@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import csv
+import hashlib
 import io
 import json
 import zipfile
@@ -92,12 +93,15 @@ def _chatgpt_export_payload(item: AccountRecord) -> dict:
     client_id = _credential_value(item, "client_id", "clientId") or str(payload.get("client_id", "") or DEFAULT_CHATGPT_CLIENT_ID)
     cookies = _credential_value(item, "cookies", "cookie")
     account_id = item.user_id or _credential_value(item, "account_id", "chatgpt_account_id") or ""
+    chatgpt_user_id = _credential_value(item, "chatgpt_user_id", "user_id")
     email_service = _mailbox_provider_name(item)
 
     if not account_id:
         account_id = str(auth_info.get("chatgpt_account_id", "") or auth_info.get("account_id", "") or "")
     if not workspace_id:
         workspace_id = str(auth_info.get("organization_id", "") or "")
+    if not chatgpt_user_id:
+        chatgpt_user_id = str(auth_info.get("user_id", "") or "")
     expires_at = None
     exp_timestamp = payload.get("exp")
     if isinstance(exp_timestamp, int) and exp_timestamp > 0:
@@ -113,6 +117,7 @@ def _chatgpt_export_payload(item: AccountRecord) -> dict:
         "password": item.password,
         "client_id": client_id,
         "account_id": account_id,
+        "chatgpt_user_id": chatgpt_user_id,
         "workspace_id": workspace_id,
         "access_token": access_token,
         "refresh_token": refresh_token,
@@ -125,7 +130,60 @@ def _chatgpt_export_payload(item: AccountRecord) -> dict:
         "expires_at": _isoformat(expires_at),
         "status": item.display_status,
         "expires_at_unix": int(expires_at.timestamp()) if expires_at else 0,
+        "phone_number": _chatgpt_phone_number(item),
+        "sms_provider": _chatgpt_sms_provider(item),
     }
+
+
+def _chatgpt_phone_resource(item: AccountRecord) -> dict:
+    for resource in item.provider_resources or []:
+        if not isinstance(resource, dict):
+            continue
+        resource_type = str(resource.get("resource_type") or "").strip().lower()
+        metadata = dict(resource.get("metadata") or {})
+        phone = (
+            str(metadata.get("phone_number") or "").strip()
+            or str(metadata.get("phone") or "").strip()
+            or str(resource.get("handle") or "").strip()
+            or str(resource.get("resource_identifier") or "").strip()
+        )
+        if not phone:
+            continue
+        if resource_type in {"phone", "sms", "phone_number"} or phone.startswith("+"):
+            return resource
+    return {}
+
+
+def _chatgpt_phone_number(item: AccountRecord) -> str:
+    for key in ("phone_number", "phone", "sms_phone_number"):
+        value = _credential_value(item, key)
+        if value:
+            return value
+    resource = _chatgpt_phone_resource(item)
+    if resource:
+        metadata = dict(resource.get("metadata") or {})
+        return (
+            str(metadata.get("phone_number") or "").strip()
+            or str(metadata.get("phone") or "").strip()
+            or str(resource.get("handle") or "").strip()
+            or str(resource.get("resource_identifier") or "").strip()
+        )
+    legacy = dict((item.overview or {}).get("legacy_extra") or {})
+    for key in ("phone_number", "phone", "sms_phone_number"):
+        value = str(legacy.get(key) or "").strip()
+        if value:
+            return value
+    return ""
+
+
+def _chatgpt_sms_provider(item: AccountRecord) -> str:
+    resource = _chatgpt_phone_resource(item)
+    if resource:
+        provider_name = str(resource.get("provider_name") or "").strip()
+        if provider_name:
+            return provider_name
+    legacy = dict((item.overview or {}).get("legacy_extra") or {})
+    return str(legacy.get("sms_provider") or "").strip()
 
 
 def _to_cpa_account(item: AccountRecord) -> SimpleNamespace:
@@ -161,40 +219,81 @@ def _generate_cpa_token_json(item: AccountRecord) -> dict:
     return generate_token_json(_to_cpa_account(item))
 
 
-def _make_sub2api_json(item: AccountRecord) -> dict:
-    payload = _chatgpt_export_payload(item)
+def _chatgpt_model_mapping() -> dict:
     return {
+        "codex-auto-review": "codex-auto-review",
+        "gpt-4o-audio-preview": "gpt-4o-audio-preview",
+        "gpt-4o-realtime-preview": "gpt-4o-realtime-preview",
+        "gpt-5.2": "gpt-5.2",
+        "gpt-5.2-2025-12-11": "gpt-5.2-2025-12-11",
+        "gpt-5.2-chat-latest": "gpt-5.2-chat-latest",
+        "gpt-5.2-pro": "gpt-5.2-pro",
+        "gpt-5.2-pro-2025-12-11": "gpt-5.2-pro-2025-12-11",
+        "gpt-5.3-codex": "gpt-5.3-codex",
+        "gpt-5.3-codex-spark": "gpt-5.3-codex-spark",
+        "gpt-5.4": "gpt-5.4",
+        "gpt-5.4-2026-03-05": "gpt-5.4-2026-03-05",
+        "gpt-5.4-mini": "gpt-5.4-mini",
+        "gpt-5.5": "gpt-5.5",
+        "gpt-image-1": "gpt-image-1",
+        "gpt-image-1.5": "gpt-image-1.5",
+        "gpt-image-2": "gpt-image-2",
+    }
+
+
+def _make_sub2api_account(item: AccountRecord) -> dict:
+    payload = _chatgpt_export_payload(item)
+    phone_number = payload["phone_number"]
+    notes_lines = [f"email={payload['email']}"]
+    if phone_number:
+        notes_lines.append(f"phone_number={phone_number}")
+    notes_lines.append(f"password={payload['password']}")
+    notes = "\n".join(notes_lines)
+    chatgpt_account_id = payload["account_id"] or payload["workspace_id"]
+    credentials = {
+        "access_token": payload["access_token"],
+        "chatgpt_user_id": payload["chatgpt_user_id"],
+        "client_id": payload["client_id"],
+        "email": payload["email"],
+        "expires_at": payload["expires_at"],
+        "id_token": payload["id_token"],
+        "model_mapping": _chatgpt_model_mapping(),
+        "organization_id": payload["workspace_id"],
+        "refresh_token": payload["refresh_token"],
+    }
+    account_extra = {
+        "access_token_sha256": hashlib.sha256(payload["access_token"].encode("utf-8")).hexdigest() if payload["access_token"] else "",
+        "account": {
+            "credentials": {
+                **credentials,
+                "chatgpt_account_id": chatgpt_account_id,
+            },
+            "platform": "openai",
+            "type": "oauth",
+        },
+    }
+    legacy = dict((item.overview or {}).get("legacy_extra") or {})
+    if legacy:
+        account_extra.update(legacy)
+    return {
+        "name": payload["email"],
+        "notes": notes,
+        "platform": "openai",
+        "type": "oauth",
+        "credentials": credentials,
+        "extra": account_extra,
+        "concurrency": 10,
+        "priority": 1,
+        "rate_multiplier": 1,
+        "auto_pause_on_expired": True,
+    }
+
+
+def _make_sub2api_json(items: list[AccountRecord]) -> dict:
+    return {
+        "exported_at": datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
         "proxies": [],
-        "accounts": [
-            {
-                "name": payload["email"],
-                "platform": "openai",
-                "type": "oauth",
-                "credentials": {
-                    "access_token": payload["access_token"],
-                    "chatgpt_account_id": payload["account_id"],
-                    "chatgpt_user_id": "",
-                    "client_id": payload["client_id"],
-                    "expires_at": payload["expires_at_unix"],
-                    "expires_in": 863999,
-                    "model_mapping": {
-                        "gpt-5.1": "gpt-5.1",
-                        "gpt-5.1-codex": "gpt-5.1-codex",
-                        "gpt-5.1-codex-max": "gpt-5.1-codex-max",
-                        "gpt-5.1-codex-mini": "gpt-5.1-codex-mini",
-                        "gpt-5.2": "gpt-5.2",
-                        "gpt-5.2-codex": "gpt-5.2-codex",
-                    },
-                    "organization_id": payload["workspace_id"],
-                    "refresh_token": payload["refresh_token"],
-                },
-                "extra": {},
-                "concurrency": 10,
-                "priority": 1,
-                "rate_multiplier": 1,
-                "auto_pause_on_expired": True,
-            }
-        ],
+        "accounts": [_make_sub2api_account(item) for item in items],
     }
 
 
@@ -345,6 +444,8 @@ class AccountExportsService:
                     "refresh_token": payload["refresh_token"],
                     "id_token": payload["id_token"],
                     "session_token": payload["session_token"],
+                    "phone_number": payload["phone_number"],
+                    "sms_provider": payload["sms_provider"],
                     "email_service": payload["email_service"],
                     "registered_at": payload["registered_at"],
                     "last_refresh": payload["last_refresh"],
@@ -378,6 +479,8 @@ class AccountExportsService:
                 "Refresh Token",
                 "ID Token",
                 "Session Token",
+                "Phone Number",
+                "SMS Provider",
                 "Email Service",
                 "Status",
                 "Registered At",
@@ -399,6 +502,8 @@ class AccountExportsService:
                     payload["refresh_token"],
                     payload["id_token"],
                     payload["session_token"],
+                    payload["phone_number"],
+                    payload["sms_provider"],
                     payload["email_service"],
                     payload["status"],
                     payload["registered_at"] or "",
@@ -414,27 +519,12 @@ class AccountExportsService:
 
     def export_chatgpt_sub2api(self, selection: AccountExportSelection) -> ExportArtifact:
         items = self._load_chatgpt_items(selection)
-        if len(items) == 1:
-            item = items[0]
-            content = json.dumps(_make_sub2api_json(item), ensure_ascii=False, indent=2)
-            return ExportArtifact(
-                filename=f"{item.email}_sub2api.json",
-                media_type="application/json",
-                content=content,
-            )
-
-        buffer = io.BytesIO()
-        with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
-            for item in items:
-                archive.writestr(
-                    f"{item.email}_sub2api.json",
-                    json.dumps(_make_sub2api_json(item), ensure_ascii=False, indent=2),
-                )
-        buffer.seek(0)
+        content = json.dumps(_make_sub2api_json(items), ensure_ascii=False, indent=2)
+        filename = f"sub2api-account-{datetime.now().strftime('%Y%m%d%H%M%S')}.json"
         return ExportArtifact(
-            filename=_timestamp_name("sub2api_tokens", "zip"),
-            media_type="application/zip",
-            content=buffer,
+            filename=filename,
+            media_type="application/json",
+            content=content,
         )
 
     def export_chatgpt_cpa(self, selection: AccountExportSelection) -> ExportArtifact:

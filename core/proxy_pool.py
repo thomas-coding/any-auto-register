@@ -4,12 +4,49 @@ from sqlmodel import Session, select
 from .db import ProxyModel, engine
 import time, threading, random
 from datetime import datetime, timezone
+import re
+import secrets
+import string
 
 
 class ProxyPool:
     def __init__(self):
         self._index = 0
         self._lock = threading.Lock()
+        self._issued_proxy_origin: dict[str, str] = {}
+
+    @staticmethod
+    def rotate_session_token(url: str) -> str:
+        """Rotate `session-xxx_lifetime-yyy` segment for fresh session/IP."""
+        raw = str(url or "").strip()
+        if not raw or "session-" not in raw or "_lifetime-" not in raw:
+            return raw
+        pattern = re.compile(r"(session-)([^_@]+)(?=_lifetime-)")
+
+        def _replace(match: re.Match) -> str:
+            old = str(match.group(2) or "").strip()
+            length = max(len(old), 8)
+            alphabet = string.ascii_letters + string.digits
+            token = "".join(secrets.choice(alphabet) for _ in range(length))
+            return f"{match.group(1)}{token}"
+
+        return pattern.sub(_replace, raw, count=1)
+
+    def _remember_issued_proxy(self, issued_url: str, origin_url: str) -> None:
+        issued = str(issued_url or "").strip()
+        origin = str(origin_url or "").strip()
+        if not issued or not origin or issued == origin:
+            return
+        with self._lock:
+            self._issued_proxy_origin[issued] = origin
+
+    def _resolve_origin_proxy(self, url: str) -> str:
+        target = str(url or "").strip()
+        if not target:
+            return target
+        with self._lock:
+            origin = self._issued_proxy_origin.pop(target, None)
+        return str(origin or target)
 
     def get_next(self, region: str = "") -> Optional[str]:
         """获取下一个可用代理。
@@ -23,7 +60,9 @@ class ProxyPool:
             from core.proxy_providers import get_dynamic_proxy
             dynamic = get_dynamic_proxy()
             if dynamic:
-                return dynamic
+                rotated = self.rotate_session_token(dynamic)
+                self._remember_issued_proxy(rotated, dynamic)
+                return rotated
         except Exception:
             pass
 
@@ -42,11 +81,15 @@ class ProxyPool:
             with self._lock:
                 idx = self._index % len(proxies)
                 self._index += 1
-            return proxies[idx].url
+            origin_url = str(proxies[idx].url or "").strip()
+            rotated = self.rotate_session_token(origin_url)
+            self._remember_issued_proxy(rotated, origin_url)
+            return rotated
 
     def report_success(self, url: str) -> None:
+        target_url = self._resolve_origin_proxy(url)
         with Session(engine) as s:
-            p = s.exec(select(ProxyModel).where(ProxyModel.url == url)).first()
+            p = s.exec(select(ProxyModel).where(ProxyModel.url == target_url)).first()
             if p:
                 p.success_count += 1
                 p.last_checked = datetime.now(timezone.utc)
@@ -54,8 +97,9 @@ class ProxyPool:
                 s.commit()
 
     def report_fail(self, url: str) -> None:
+        target_url = self._resolve_origin_proxy(url)
         with Session(engine) as s:
-            p = s.exec(select(ProxyModel).where(ProxyModel.url == url)).first()
+            p = s.exec(select(ProxyModel).where(ProxyModel.url == target_url)).first()
             if p:
                 p.fail_count += 1
                 p.last_checked = datetime.now(timezone.utc)

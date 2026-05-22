@@ -2,8 +2,12 @@
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 import html
+import json
 import logging
+import os
 import re
+import threading
+from pathlib import Path
 from urllib.parse import urlencode, urlparse
 
 logger = logging.getLogger(__name__)
@@ -159,6 +163,500 @@ def _normalize_api_base_url(value: str | None, *, default: str, label: str) -> s
     return raw.rstrip("/")
 
 
+class SmsBowerGmailMailbox(BaseMailbox):
+    """Use pre-created Gmail accounts + signature URL to fetch OTP/link from SMSBower mail API."""
+
+    def __init__(
+        self,
+        *,
+        pool_text: str = "",
+        pool_file: str = "",
+        poll_interval: int = 3,
+        max_wait_seconds: int = 30,
+        allow_reuse: bool = False,
+        consume_pool_file: bool = False,
+        skip_registered: bool = True,
+        registered_platform: str = "chatgpt",
+        state_file: str = "",
+        proxy: str | None = None,
+    ):
+        self.pool_text = str(pool_text or "")
+        self.pool_file = str(pool_file or "")
+        self.poll_interval = max(1, int(poll_interval or 3))
+        self.max_wait_seconds = max(30, int(max_wait_seconds or 30))
+        self.allow_reuse = bool(allow_reuse)
+        self.consume_pool_file = bool(consume_pool_file)
+        self.skip_registered = bool(skip_registered)
+        self.registered_platform = str(registered_platform or "chatgpt").strip().lower()
+        self.proxy = {"http": proxy, "https": proxy} if proxy else None
+        self._pool_file_lock = threading.Lock()
+        self.state_file = str(state_file or "").strip()
+        if not self.state_file:
+            data_dir = Path(__file__).resolve().parent.parent / "data"
+            data_dir.mkdir(parents=True, exist_ok=True)
+            self.state_file = str(data_dir / ".smsbower_gmail_pool_state.json")
+
+        self._entries = self._load_entries()
+        self._next_index = 0
+        self._allocated: dict[str, dict] = {}
+        self._last_payload_hash: dict[str, str] = {}
+        self._last_returned_code: dict[str, str] = {}
+        self._used_codes: dict[str, set[str]] = {}
+        self._used_emails: set[str] = set()
+        self._consumed_emails: set[str] = set()
+        self._registered_emails_cache: set[str] | None = None
+
+        if not self._entries:
+            raise RuntimeError("SMSBower Gmail 邮箱池为空，请配置 smsbower_gmail_pool_file 或 smsbower_gmail_pool_text")
+        self._load_state()
+
+    def _load_registered_emails(self) -> set[str]:
+        if not self.skip_registered:
+            return set()
+        if self._registered_emails_cache is not None:
+            return self._registered_emails_cache
+        try:
+            import sqlite3
+
+            db_file = Path(__file__).resolve().parent.parent / "account_manager.db"
+            if not db_file.exists():
+                self._registered_emails_cache = set()
+                return set()
+            with sqlite3.connect(str(db_file)) as conn:
+                cur = conn.cursor()
+                if self.registered_platform:
+                    cur.execute(
+                        "SELECT LOWER(email) FROM accounts WHERE LOWER(platform)=? AND email IS NOT NULL AND email<>''",
+                        (self.registered_platform,),
+                    )
+                else:
+                    cur.execute(
+                        "SELECT LOWER(email) FROM accounts WHERE email IS NOT NULL AND email<>''"
+                    )
+                rows = cur.fetchall()
+            loaded = {str(row[0] or "").strip().lower() for row in rows if str(row[0] or "").strip()}
+            self._registered_emails_cache = loaded
+            return loaded
+        except Exception:
+            return set()
+
+    def _load_state(self) -> None:
+        try:
+            path = Path(self.state_file)
+            if not path.exists():
+                return
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            next_index = int(payload.get("next_index", 0) or 0)
+            if next_index >= 0:
+                self._next_index = next_index
+            used_codes = payload.get("used_codes") or {}
+            if isinstance(used_codes, dict):
+                normalized: dict[str, set[str]] = {}
+                for email_key, codes in used_codes.items():
+                    ek = str(email_key or "").strip().lower()
+                    if not ek:
+                        continue
+                    if isinstance(codes, list):
+                        normalized[ek] = {str(c or "").strip() for c in codes if str(c or "").strip()}
+                self._used_codes = normalized
+            used_emails = payload.get("used_emails") or []
+            if isinstance(used_emails, list):
+                self._used_emails = {str(e or "").strip().lower() for e in used_emails if str(e or "").strip()}
+        except Exception:
+            self._next_index = 0
+
+    def _save_state(self) -> None:
+        try:
+            path = Path(self.state_file)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            payload = {
+                "next_index": int(self._next_index or 0),
+                "used_codes": {
+                    key: list(codes)[-20:]
+                    for key, codes in self._used_codes.items()
+                    if key and codes
+                },
+                "used_emails": list(self._used_emails),
+            }
+            path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+
+    def _mark_code_used(self, email_key: str, code: str) -> None:
+        ek = str(email_key or "").strip().lower()
+        c = str(code or "").strip()
+        if not ek or not c:
+            return
+        bucket = self._used_codes.setdefault(ek, set())
+        bucket.add(c)
+        if len(bucket) > 30:
+            trimmed = list(bucket)[-20:]
+            self._used_codes[ek] = set(trimmed)
+        self._save_state()
+
+    def _is_code_used(self, email_key: str, code: str) -> bool:
+        ek = str(email_key or "").strip().lower()
+        c = str(code or "").strip()
+        if not ek or not c:
+            return False
+        return c in self._used_codes.get(ek, set())
+
+    @staticmethod
+    def _normalize_url(value: str) -> str:
+        raw = str(value or "").strip()
+        if not raw:
+            return ""
+        if "://" not in raw:
+            raw = f"https://{raw.lstrip('/')}"
+        return raw
+
+    @staticmethod
+    def _parse_pool_line(line: str) -> tuple[str, str]:
+        raw = str(line or "").strip()
+        if not raw or raw.startswith("#"):
+            return "", ""
+        if "----" in raw:
+            parts = raw.split("----", 1)
+            email = str(parts[0] or "").strip()
+            url = str(parts[1] or "").strip()
+            return email, url
+        tokens = [item.strip() for item in raw.split() if item.strip()]
+        if len(tokens) >= 2:
+            return tokens[0], tokens[1]
+        return "", ""
+
+    def _load_entries(self) -> list[dict]:
+        lines: list[str] = []
+        if self.pool_file:
+            try:
+                with open(self.pool_file, "r", encoding="utf-8") as f:
+                    lines.extend(f.read().splitlines())
+            except UnicodeDecodeError:
+                with open(self.pool_file, "r", encoding="gbk", errors="ignore") as f:
+                    lines.extend(f.read().splitlines())
+        if self.pool_text:
+            lines.extend(self.pool_text.splitlines())
+
+        entries: list[dict] = []
+        seen: set[str] = set()
+        for line in lines:
+            email, url = self._parse_pool_line(line)
+            if not email or not url:
+                continue
+            key = email.lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            entries.append(
+                {
+                    "email": email,
+                    "fetch_url": self._normalize_url(url),
+                }
+            )
+        return entries
+
+    @staticmethod
+    def _read_text_lines(path: Path) -> tuple[list[str], str]:
+        try:
+            return path.read_text(encoding="utf-8").splitlines(), "utf-8"
+        except UnicodeDecodeError:
+            return path.read_text(encoding="gbk", errors="ignore").splitlines(), "gbk"
+
+    def _consume_pool_entry(self, entry: dict) -> None:
+        if not self.consume_pool_file or not self.pool_file:
+            return
+        path = Path(self.pool_file)
+        if not path.exists():
+            return
+        target_email = str(entry.get("email") or "").strip().lower()
+        target_url = self._normalize_url(str(entry.get("fetch_url") or "").strip())
+        if not target_email:
+            return
+
+        with self._pool_file_lock:
+            try:
+                lines, encoding = self._read_text_lines(path)
+                kept: list[str] = []
+                removed = False
+                for raw in lines:
+                    email, url = self._parse_pool_line(raw)
+                    email_key = str(email or "").strip().lower()
+                    if removed or email_key != target_email:
+                        kept.append(raw)
+                        continue
+                    line_url = self._normalize_url(str(url or "").strip()) if url else ""
+                    if target_url and line_url and line_url != target_url:
+                        kept.append(raw)
+                        continue
+                    removed = True
+                if removed:
+                    with open(path, "w", encoding=encoding, errors="ignore") as f:
+                        if kept:
+                            f.write("\n".join(kept) + "\n")
+                        else:
+                            f.write("")
+            except Exception as exc:
+                logger.warning("smsbower_gmail consume_pool_file failed: %s", exc)
+                return
+
+    @staticmethod
+    def _payload_hash(text: str) -> str:
+        import hashlib
+
+        return hashlib.sha256(str(text or "").encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def _collect_strings(value) -> list[str]:
+        results: list[str] = []
+        if value is None:
+            return results
+        if isinstance(value, str):
+            if value.strip():
+                results.append(value)
+            return results
+        if isinstance(value, dict):
+            for k, v in value.items():
+                key = str(k or "")
+                if key:
+                    results.append(key)
+                results.extend(SmsBowerGmailMailbox._collect_strings(v))
+            return results
+        if isinstance(value, list):
+            for item in value:
+                results.extend(SmsBowerGmailMailbox._collect_strings(item))
+            return results
+        text = str(value or "").strip()
+        if text:
+            results.append(text)
+        return results
+
+    def _fetch_payload(self, entry: dict) -> tuple[str, object | None]:
+        import requests
+
+        url = str(entry.get("fetch_url") or "").strip()
+        if not url:
+            raise RuntimeError(f"SMSBower 邮箱条目缺少 fetch_url: {entry.get('email', '')}")
+        response = insecure_request(
+            requests.get,
+            url,
+            proxies=self.proxy,
+            timeout=20,
+        )
+        text = str(response.text or "").strip()
+        parsed = None
+        try:
+            parsed = response.json()
+        except Exception:
+            parsed = None
+        return text, parsed
+
+    def _extract_code(self, text: str, parsed, code_pattern: str | None) -> str:
+        import re
+
+        pattern = re.compile(code_pattern) if code_pattern else re.compile(r"(?<!\d)(\d{6})(?!\d)")
+        candidates = [text]
+        candidates.extend(self._collect_strings(parsed))
+        for candidate in candidates:
+            cleaned = re.sub(r"<[^>]+>", " ", str(candidate or ""))
+            match = pattern.search(cleaned)
+            if match:
+                return match.group(1) if match.groups() else match.group(0)
+        return ""
+
+    def _extract_code_candidates(self, text: str, parsed, code_pattern: str | None) -> list[str]:
+        import re
+
+        pattern = re.compile(code_pattern) if code_pattern else re.compile(r"(?<!\d)(\d{6})(?!\d)")
+        candidates: list[str] = []
+
+        if isinstance(parsed, dict):
+            primary = str(parsed.get("code") or "").strip()
+            if primary and pattern.search(primary):
+                candidates.append(pattern.search(primary).group(0))
+
+            all_codes = parsed.get("all_codes")
+            if isinstance(all_codes, list):
+                for raw in reversed(all_codes):
+                    value = str(raw or "").strip()
+                    m = pattern.search(value)
+                    if m:
+                        candidates.append(m.group(0))
+
+        fallback = self._extract_code(text, parsed, code_pattern)
+        if fallback:
+            candidates.append(fallback)
+
+        deduped: list[str] = []
+        seen: set[str] = set()
+        for code in candidates:
+            if code and code not in seen:
+                seen.add(code)
+                deduped.append(code)
+        return deduped
+
+    def _extract_link(self, text: str, parsed, keyword: str) -> str:
+        link = _extract_verification_link(text, keyword)
+        if link:
+            return link
+        for candidate in self._collect_strings(parsed):
+            c = str(candidate or "").strip()
+            if c.startswith("http://") or c.startswith("https://"):
+                if not keyword or keyword.lower() in c.lower():
+                    return c
+        return ""
+
+    def _build_account(self, entry: dict) -> MailboxAccount:
+        email = str(entry.get("email") or "").strip()
+        fetch_url = str(entry.get("fetch_url") or "").strip()
+        return MailboxAccount(
+            email=email,
+            account_id=email,
+            extra={
+                "smsbower_fetch_url": fetch_url,
+                "provider_resource": {
+                    "provider_type": "mailbox",
+                    "provider_name": "smsbower_gmail",
+                    "resource_type": "mailbox",
+                    "resource_identifier": email,
+                    "handle": email,
+                    "display_name": email,
+                    "metadata": {
+                        "email": email,
+                        "fetch_url": fetch_url,
+                    },
+                },
+            },
+        )
+
+    def _entry_for_account(self, account: MailboxAccount) -> dict:
+        key = str(account.email or "").strip().lower()
+        cached = self._allocated.get(key)
+        if cached:
+            return cached
+        for entry in self._entries:
+            if str(entry.get("email") or "").strip().lower() == key:
+                self._allocated[key] = entry
+                return entry
+        raise RuntimeError(f"SMSBower 邮箱池中未找到账号: {account.email}")
+
+    def get_email(self) -> MailboxAccount:
+        total = len(self._entries)
+        if total <= 0:
+            raise RuntimeError("SMSBower Gmail 邮箱池为空")
+        registered_emails = self._load_registered_emails()
+
+        if self.allow_reuse:
+            start = self._next_index
+            for offset in range(total):
+                idx = (start + offset) % total
+                entry = self._entries[idx]
+                email_key = str(entry.get("email") or "").strip().lower()
+                if email_key in self._consumed_emails:
+                    continue
+                if email_key in registered_emails:
+                    continue
+                self._next_index = (idx + 1) % total
+                self._save_state()
+                account = self._build_account(entry)
+                self._allocated[email_key] = entry
+                self._consume_pool_entry(entry)
+                if self.consume_pool_file:
+                    self._consumed_emails.add(email_key)
+                return account
+            raise RuntimeError("邮箱池中的邮箱都已注册（关闭 smsbower_gmail_skip_registered 可忽略）")
+
+        start = self._next_index
+        for offset in range(total):
+            idx = (start + offset) % total
+            entry = self._entries[idx]
+            email_key = str(entry.get("email") or "").strip().lower()
+            if email_key in self._consumed_emails:
+                continue
+            if email_key in self._allocated:
+                continue
+            if email_key in self._used_emails:
+                continue
+            if email_key in registered_emails:
+                continue
+            self._next_index = (idx + 1) % total
+            self._used_emails.add(email_key)
+            self._save_state()
+            account = self._build_account(entry)
+            self._allocated[email_key] = entry
+            self._consume_pool_entry(entry)
+            if self.consume_pool_file:
+                self._consumed_emails.add(email_key)
+            return account
+        raise RuntimeError("SMSBower Gmail 邮箱池已耗尽（或全部已注册，或可开启 smsbower_gmail_allow_reuse）")
+
+    def get_current_ids(self, account: MailboxAccount) -> set:
+        # SMSBower signature API only exposes a "latest snapshot" view.
+        # Treating current snapshot as before_ids may suppress a still-valid code.
+        # For this provider we intentionally disable baseline filtering.
+        return set()
+
+    def wait_for_code(
+        self,
+        account: MailboxAccount,
+        keyword: str = "",
+        timeout: int = 120,
+        before_ids: set = None,
+        code_pattern: str = None,
+    ) -> str:
+        import json
+        import time
+
+        entry = self._entry_for_account(account)
+        email_key = str(account.email or "").strip().lower()
+        effective_timeout = min(max(1, int(timeout or 120)), self.max_wait_seconds)
+        start = time.time()
+        while time.time() - start < effective_timeout:
+            text, parsed = self._fetch_payload(entry)
+            merged = text
+            if parsed is not None:
+                merged = f"{merged}\n{json.dumps(parsed, ensure_ascii=False, separators=(',', ':'))}"
+            snapshot = self._payload_hash(merged)
+            if keyword and keyword.lower() not in merged.lower():
+                code_candidates: list[str] = []
+            else:
+                code_candidates = self._extract_code_candidates(merged, parsed, code_pattern)
+            selected_code = next(
+                (code for code in code_candidates if not self._is_code_used(email_key, code)),
+                "",
+            )
+
+            if selected_code:
+                self._last_payload_hash[email_key] = snapshot
+                self._last_returned_code[email_key] = selected_code
+                self._mark_code_used(email_key, selected_code)
+                return selected_code
+
+            time.sleep(self.poll_interval)
+        raise TimeoutError(f"SMSBower Gmail 等待验证码超时 ({effective_timeout}s)")
+
+    def wait_for_link(self, account: MailboxAccount, keyword: str = "", timeout: int = 120, before_ids: set = None) -> str:
+        import json
+        import time
+
+        entry = self._entry_for_account(account)
+        seen = set(before_ids or [])
+        start = time.time()
+        while time.time() - start < timeout:
+            text, parsed = self._fetch_payload(entry)
+            merged = text
+            if parsed is not None:
+                merged = f"{merged}\n{json.dumps(parsed, ensure_ascii=False, separators=(',', ':'))}"
+            snapshot = self._payload_hash(merged)
+            if snapshot not in seen:
+                link = self._extract_link(merged, parsed, keyword)
+                if link:
+                    self._last_payload_hash[str(account.email or "").strip().lower()] = snapshot
+                    return link
+                seen.add(snapshot)
+            time.sleep(self.poll_interval)
+        raise TimeoutError(f"SMSBower Gmail 等待验证链接超时 ({timeout}s)")
+
+
 def _create_tempmail(extra: dict, proxy: str | None) -> 'BaseMailbox':
     return TempMailLolMailbox(proxy=proxy)
 
@@ -259,7 +757,23 @@ def _create_generic_http(extra: dict, proxy: str | None, *, pipeline_config: dic
     )
 
 
+def _create_smsbower_gmail(extra: dict, proxy: str | None) -> 'BaseMailbox':
+    return SmsBowerGmailMailbox(
+        pool_text=extra.get("smsbower_gmail_pool_text", ""),
+        pool_file=extra.get("smsbower_gmail_pool_file", ""),
+        poll_interval=int(extra.get("smsbower_gmail_poll_interval") or 3),
+        max_wait_seconds=int(extra.get("smsbower_gmail_max_wait_seconds") or 30),
+        allow_reuse=str(extra.get("smsbower_gmail_allow_reuse", "")).strip().lower() in {"1", "true", "yes", "on"},
+        consume_pool_file=str(extra.get("smsbower_gmail_consume_pool_file", "")).strip().lower() in {"1", "true", "yes", "on"},
+        skip_registered=str(extra.get("smsbower_gmail_skip_registered", "1")).strip().lower() not in {"0", "false", "no", "off"},
+        registered_platform=str(extra.get("smsbower_gmail_registered_platform", "chatgpt") or "chatgpt").strip().lower(),
+        state_file=extra.get("smsbower_gmail_state_file", ""),
+        proxy=proxy,
+    )
+
+
 MAILBOX_FACTORY_REGISTRY = {
+    "smsbower_gmail": _create_smsbower_gmail,
     "generic_http_mailbox": _create_generic_http,
     "tempmail_lol_api": _create_tempmail,
     "tempmail_web_api": _create_tempmail_web,
@@ -273,6 +787,8 @@ MAILBOX_FACTORY_REGISTRY = {
     "local_ms_pool": _create_local_ms_pool,
     "laoudo_api": _create_laoudo,
     # backward-compat fallback
+    "smsbower_gmail_api": _create_smsbower_gmail,
+    "smsbower_gmail_mailbox": _create_smsbower_gmail,
     "generic_http": _create_generic_http,
     "tempmail_lol": _create_tempmail,
     "tempmail_web": _create_tempmail_web,
@@ -683,7 +1199,14 @@ class TempMailWebMailbox(BaseMailbox):
                 launch_opts["proxy"] = proxy_config
             else:
                 launch_opts["proxy"] = {"server": self.proxy}
-            launch_opts["geoip"] = True
+            geoip_enabled = str(os.environ.get("AAR_CAMOUFOX_GEOIP", "")).strip().lower() in {
+                "1",
+                "true",
+                "yes",
+                "on",
+            }
+            if geoip_enabled:
+                launch_opts["geoip"] = True
         self._browser = Camoufox(**launch_opts)
         browser = self._browser.__enter__()
         self._page = browser.new_page()

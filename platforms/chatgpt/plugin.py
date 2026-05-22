@@ -126,6 +126,29 @@ class ChatGPTPlatform(BasePlatform):
 
     def _map_chatgpt_result(self, result: dict, *, password: str = "", user_id: str = "") -> RegistrationResult:
         _assert_complete_oauth_callback(result)
+        phone_number = str(result.get("phone_number", "") or "").strip()
+        sms_provider = str(result.get("sms_provider", "") or "").strip()
+        sms_activation_id = str(result.get("sms_activation_id", "") or "").strip()
+        sms_country = str(result.get("sms_country", "") or "").strip()
+        sms_service = str(result.get("sms_service", "") or "").strip()
+        provider_resources = []
+        if phone_number:
+            provider_resources.append(
+                {
+                    "provider_type": "sms",
+                    "provider_name": sms_provider,
+                    "resource_type": "phone",
+                    "resource_identifier": sms_activation_id or phone_number,
+                    "handle": phone_number,
+                    "display_name": phone_number,
+                    "metadata": {
+                        "phone_number": phone_number,
+                        "activation_id": sms_activation_id,
+                        "country": sms_country,
+                        "service": sms_service,
+                    },
+                }
+            )
         return RegistrationResult(
             email=result.get("email", ""),
             password=password or result.get("password", ""),
@@ -140,6 +163,12 @@ class ChatGPTPlatform(BasePlatform):
                 "workspace_id": result.get("workspace_id", ""),
                 "cookies": result.get("cookies", ""),
                 "profile": result.get("profile", {}),
+                "phone_number": phone_number,
+                "sms_provider": sms_provider,
+                "sms_activation_id": sms_activation_id,
+                "sms_country": sms_country,
+                "sms_service": sms_service,
+                "provider_resources": provider_resources,
             },
         )
 

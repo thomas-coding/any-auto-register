@@ -125,6 +125,26 @@ def parse_xinlan_common_rows(text: str) -> list[LocalMicrosoftMailboxEntry]:
         parts = split_xinlan_common_line(line)
         if not parts:
             continue
+        # Support compact 4-column format:
+        # email----password----client_id----refresh_token
+        if len(parts) == 4:
+            email = _safe_text(parts[0])
+            if "@" not in email:
+                continue
+            entry = LocalMicrosoftMailboxEntry(
+                email=email,
+                password=_safe_text(parts[1]),
+                login_account=email,
+                client_id=_safe_text(parts[2]),
+                refresh_token=_safe_text(parts[3]),
+                raw=line,
+            )
+            if entry.key in seen:
+                continue
+            seen.add(entry.key)
+            entries.append(entry)
+            continue
+
         padded = parts + [""] * max(0, 19 - len(parts))
         email = _safe_text(padded[0])
         if "@" not in email:
@@ -179,6 +199,9 @@ class LocalMicrosoftMailboxPool(BaseMailbox):
         self.graph_scope = str(graph_scope or DEFAULT_GRAPH_SCOPE).strip()
         self.allow_reuse = bool(allow_reuse)
         self.proxy = {"http": proxy, "https": proxy} if proxy else None
+        # Track already-returned OTP codes per mailbox within this worker
+        # lifecycle to avoid repeatedly returning stale codes after resend.
+        self._used_codes: dict[str, set[str]] = {}
 
     @classmethod
     def from_config(cls, config: dict) -> "LocalMicrosoftMailboxPool":
@@ -461,6 +484,8 @@ class LocalMicrosoftMailboxPool(BaseMailbox):
     ) -> str:
         seen = set(before_ids or [])
         pattern = re.compile(code_pattern or r"(?<!#)(?<!\d)(\d{6})(?!\d)")
+        account_key = str(getattr(account, "email", "") or "").strip().lower()
+        used_codes = self._used_codes.setdefault(account_key, set())
         start = time.time()
         while time.time() - start < timeout:
             for mail in self._messages(account):
@@ -474,7 +499,14 @@ class LocalMicrosoftMailboxPool(BaseMailbox):
                     continue
                 match = pattern.search(text)
                 if match:
-                    return match.group(1) if match.groups() else match.group(0)
+                    code = match.group(1) if match.groups() else match.group(0)
+                    if code in used_codes:
+                        continue
+                    used_codes.add(code)
+                    if len(used_codes) > 50:
+                        # Keep memory bounded in long-lived workers.
+                        self._used_codes[account_key] = set(list(used_codes)[-30:])
+                    return code
             time.sleep(5)
         raise TimeoutError(f"等待验证码超时 ({timeout}s)")
 

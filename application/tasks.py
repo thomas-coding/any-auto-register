@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import sys
 import threading
 import time
 import uuid
@@ -294,6 +295,7 @@ def append_task_event(task_id: str, message: str, *, event_type: str = "log", le
 
 
 def mark_incomplete_tasks_interrupted() -> None:
+    interrupted_ids: list[str] = []
     with Session(engine) as session:
         non_terminal = [TASK_STATUS_PENDING] + list(ACTIVE_TASK_STATUSES)
         tasks = session.exec(
@@ -305,10 +307,11 @@ def mark_incomplete_tasks_interrupted() -> None:
             task.finished_at = _utcnow()
             task.updated_at = _utcnow()
             session.add(task)
+            interrupted_ids.append(str(task.id))
         session.commit()
-    for task in tasks:
+    for task_id in interrupted_ids:
         append_task_event(
-            task.id,
+            task_id,
             "任务在服务重启后被标记为中断",
             event_type="state",
             level="warning",
@@ -380,7 +383,13 @@ class TaskLogger:
             level=level,
             detail=detail,
         )
-        print(f"[task:{self.task_id}] {message}")
+        line = f"[task:{self.task_id}] {message}"
+        try:
+            print(line)
+        except UnicodeEncodeError:
+            encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+            safe_line = line.encode(encoding, errors="replace").decode(encoding, errors="replace")
+            print(safe_line)
 
     def mark_running(self) -> None:
         def _update(task: TaskModel) -> None:
@@ -750,13 +759,33 @@ def _execute_register_task(payload: dict[str, Any], logger: TaskLogger) -> None:
     def _do_one(index: int) -> bool | str:
         if logger.is_cancel_requested():
             return "__cancel_requested__"
-        resolved_proxy = proxy or proxy_pool.get_next()
+        if proxy:
+            resolved_proxy = proxy_pool.rotate_session_token(proxy)
+        else:
+            resolved_proxy = proxy_pool.get_next()
         platform = _build_platform_instance(platform_name, payload, logger, resolved_proxy=resolved_proxy, shared_mailbox=shared_mailbox)
         try:
             logger.log(f"开始注册第 {index + 1}/{count} 个账号")
             if resolved_proxy:
                 logger.log(f"使用代理: {resolved_proxy}")
-            account = platform.register(email=email, password=password)
+            # Some mailbox pools contain emails that already have an OpenAI account.
+            # When that happens, ChatGPT browser flow will raise a recoverable error
+            # ("邮箱已注册..."). If the task did not pin an email, rotate to the next
+            # mailbox entry and retry a few times before failing.
+            max_rotate = max(int(extra.get("mailbox_email_in_use_retries", 6) or 6), 0)
+            rotate_attempts = 0
+            while True:
+                try:
+                    account = platform.register(email=email, password=password)
+                    break
+                except Exception as exc:
+                    msg = str(exc or "").strip()
+                    is_in_use = ("邮箱已注册" in msg) or ("already" in msg.lower() and "register" in msg.lower())
+                    if email is None and is_in_use and rotate_attempts < max_rotate and not logger.is_cancel_requested():
+                        rotate_attempts += 1
+                        logger.log(f"邮箱已注册，自动换下一个邮箱重试 ({rotate_attempts}/{max_rotate})", level="warning")
+                        continue
+                    raise
             save_account(account)
             _auto_followup_windsurf_payment(
                 platform_name=platform_name,
@@ -772,9 +801,9 @@ def _execute_register_task(payload: dict[str, Any], logger: TaskLogger) -> None:
             _save_task_log(platform_name, account.email, "success")
             _auto_upload_cpa(logger, account)
             _auto_push_any2api(logger, account)
-            extra = dict(account.extra or {})
-            overview = dict(extra.get("account_overview") or {})
-            cashier_url = str(extra.get("cashier_url") or overview.get("cashier_url") or "")
+            account_extra = dict(account.extra or {})
+            overview = dict(account_extra.get("account_overview") or {})
+            cashier_url = str(account_extra.get("cashier_url") or overview.get("cashier_url") or "")
             if cashier_url:
                 logger.log(f"  [升级链接] {cashier_url}")
                 logger.add_cashier_url(cashier_url)

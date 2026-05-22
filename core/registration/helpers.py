@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 from typing import Any
 
 from core.base_sms import create_phone_callbacks
@@ -56,18 +57,48 @@ def build_otp_callback(
     mail_acct = getattr(ctx.identity, "mailbox_account", None)
     if not mailbox or not mail_acct:
         return None
+    used_codes: set[str] = set()
 
     def otp_cb():
         ctx.log(wait_message)
-        kwargs = {"keyword": keyword, "before_ids": getattr(ctx.identity, "before_ids", set())}
-        if timeout is not None:
-            kwargs["timeout"] = timeout
-        if code_pattern:
-            kwargs["code_pattern"] = code_pattern
-        code = mailbox.wait_for_code(mail_acct, **kwargs)
-        if code:
+        before_ids = getattr(ctx.identity, "before_ids", set())
+        if timeout is None:
+            kwargs = {"keyword": keyword, "before_ids": before_ids}
+            if code_pattern:
+                kwargs["code_pattern"] = code_pattern
+            code = mailbox.wait_for_code(mail_acct, **kwargs)
+            if code:
+                used_codes.add(str(code))
+                ctx.log(f"{success_label}: {code}")
+            return code
+
+        deadline = time.time() + max(1, int(timeout))
+        while time.time() < deadline:
+            remaining = max(1, int(deadline - time.time()))
+            kwargs = {
+                "keyword": keyword,
+                "before_ids": getattr(ctx.identity, "before_ids", set()),
+                "timeout": remaining,
+            }
+            if code_pattern:
+                kwargs["code_pattern"] = code_pattern
+            code = mailbox.wait_for_code(mail_acct, **kwargs)
+            if not code:
+                continue
+            code = str(code).strip()
+            if code in used_codes:
+                ctx.log(f"{success_label}重复，忽略旧码: {code}")
+                try:
+                    ctx.identity.before_ids = mailbox.get_current_ids(mail_acct)
+                except Exception:
+                    pass
+                time.sleep(1)
+                continue
+            used_codes.add(code)
             ctx.log(f"{success_label}: {code}")
-        return code
+            return code
+
+        raise TimeoutError(f"{wait_message}超时 ({int(timeout)}s)")
 
     return otp_cb
 

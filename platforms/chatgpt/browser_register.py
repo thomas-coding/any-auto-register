@@ -1,6 +1,7 @@
 """ChatGPT 浏览器注册流程（Camoufox）。"""
 import base64
 import json
+import os
 import random
 import re
 import secrets
@@ -9,6 +10,7 @@ import uuid
 from typing import Callable, Optional
 from urllib.parse import urljoin, urlparse
 
+from camoufox.addons import DefaultAddons
 from camoufox.sync_api import Camoufox
 
 from .constants import (
@@ -664,6 +666,8 @@ def _oauth_url_matches_state(url: str, state: str) -> bool:
 
 def _extract_auth_error_text(page) -> str:
     selectors = [
+        "text=Oops",
+        "text=Something went wrong",
         "text=Failed to create account",
         "text=Sorry, we cannot create your account",
         "text=Please try again",
@@ -681,6 +685,80 @@ def _extract_auth_error_text(page) -> str:
         if text and "oai_log" not in text and "SSR_HTML" not in text:
             return text
     return ""
+
+
+def _get_env_int(name: str, default: int, minimum: int = 1, maximum: int = 10) -> int:
+    raw = str(os.environ.get(name, str(default))).strip()
+    try:
+        value = int(raw)
+    except Exception:
+        value = default
+    value = max(minimum, value)
+    value = min(maximum, value)
+    return value
+
+
+def _get_auth_retry_attempts() -> int:
+    return _get_env_int("AAR_AUTH_RETRY_ATTEMPTS", 3, minimum=1, maximum=8)
+
+
+def _is_transient_auth_error_text(text: str) -> bool:
+    normalized = str(text or "").strip().lower()
+    if not normalized:
+        return False
+    transient_tokens = (
+        "oops",
+        "something went wrong",
+        "please try again",
+        "try again later",
+        "temporarily unavailable",
+        "too many requests",
+        "rate limit",
+        "network error",
+        "request failed",
+        "timeout",
+        "请稍后再试",
+        "暂时不可用",
+        "请求过于频繁",
+    )
+    return any(token in normalized for token in transient_tokens)
+
+
+def _is_retryable_password_submit_response(result: dict) -> bool:
+    if not isinstance(result, dict):
+        return False
+    status = int((result or {}).get("status") or 0)
+    if status == 0:
+        return True
+    if status in {429, 500, 502, 503, 504}:
+        return True
+    text = str((result or {}).get("text") or "").strip()
+    return _is_transient_auth_error_text(text)
+
+
+def _prepare_password_retry(page, fallback_url: str, log, *, context: str) -> None:
+    current_url = str(page.url or "")
+    log(f"{context} 准备重试，当前 URL: {current_url[:120]}")
+    if _find_first_selector(page, PASSWORD_INPUT_SELECTORS):
+        return
+
+    try:
+        page.reload(wait_until="domcontentloaded", timeout=20000)
+        time.sleep(1)
+    except Exception:
+        pass
+
+    if _find_first_selector(page, PASSWORD_INPUT_SELECTORS):
+        return
+
+    target_url = str(fallback_url or current_url or "").strip()
+    if not target_url:
+        return
+    try:
+        page.goto(target_url, wait_until="domcontentloaded", timeout=20000)
+        time.sleep(1)
+    except Exception:
+        pass
 
 
 def _fill_input_like_user(page, selector: str, value: str) -> bool:
@@ -761,6 +839,40 @@ def _submit_form_with_fallback(page, input_selector: str) -> bool:
                 }
                 """,
                 input_selector,
+            )
+        )
+    except Exception:
+        return False
+
+
+def _submit_form_with_locator_fallback(locator) -> bool:
+    try:
+        return bool(
+            locator.evaluate(
+                """
+                (input) => {
+                  if (!input) return false;
+                  const form = input.form || input.closest?.('form');
+                  if (form?.requestSubmit) {
+                    form.requestSubmit();
+                    return true;
+                  }
+                  if (form?.submit) {
+                    form.submit();
+                    return true;
+                  }
+                  input.focus?.();
+                  for (const type of ['keydown', 'keypress', 'keyup']) {
+                    input.dispatchEvent(new KeyboardEvent(type, {
+                      key: 'Enter',
+                      code: 'Enter',
+                      bubbles: true,
+                      cancelable: true,
+                    }));
+                  }
+                  return true;
+                }
+                """
             )
         )
     except Exception:
@@ -976,10 +1088,9 @@ def _recover_signup_password_page(page, log) -> bool:
 
 def _wait_for_signup_entry_transition(page, log, timeout: int = 20) -> dict:
     deadline = time.time() + timeout
+    started_at = time.time()
+    passwordless_fallback_clicked = False
     while time.time() < deadline:
-        if _click_passwordless_login_if_available(page, log, context="邮箱页提交后"):
-            time.sleep(0.5)
-            continue
         state = _derive_registration_state_from_page(page)
         if state.get("page_type") in {
             "create_account_password",
@@ -996,6 +1107,17 @@ def _wait_for_signup_entry_transition(page, log, timeout: int = 20) -> dict:
         error_text = _extract_auth_error_text(page)
         if error_text:
             raise RuntimeError(f"邮箱页提交失败: {error_text[:300]}")
+
+        # 密码优先：仅当长时间停留在邮箱页且无法进入密码页时，才回退到一次性验证码登录。
+        if (
+            not passwordless_fallback_clicked
+            and (time.time() - started_at) >= 8
+            and not _find_first_selector(page, PASSWORD_INPUT_SELECTORS)
+            and _click_passwordless_login_if_available(page, log, context="邮箱页提交后(密码优先回退)")
+        ):
+            passwordless_fallback_clicked = True
+            time.sleep(0.5)
+            continue
         time.sleep(0.25)
     raise RuntimeError("邮箱页提交后未进入密码/验证码页面")
 
@@ -1668,13 +1790,12 @@ def _submit_login_email_via_page(page, email: str, log) -> dict:
         raise RuntimeError("OAuth 邮箱页未找到 Continue 按钮")
 
     deadline = time.time() + 20
+    started_at = time.time()
+    passwordless_fallback_clicked = False
     last_url = start_url
     while time.time() < deadline:
         current_url = str(page.url or "")
         last_url = current_url or last_url
-        if _click_passwordless_login_if_available(page, log, context="OAuth 邮箱页提交后"):
-            time.sleep(0.5)
-            continue
         state = _derive_oauth_state_from_page(page)
         page_type = str(state.get("page_type") or "")
         if page_type in {
@@ -1696,6 +1817,17 @@ def _submit_login_email_via_page(page, email: str, log) -> dict:
         error_text = _extract_auth_error_text(page)
         if error_text:
             return {"ok": False, "status": 400, "url": current_url, "data": None, "text": error_text}
+
+        # 密码优先：仅在邮箱页停留过久且无密码输入入口时，才尝试 passwordless/OTP 回退。
+        if (
+            not passwordless_fallback_clicked
+            and (time.time() - started_at) >= 8
+            and not _find_first_selector(page, PASSWORD_INPUT_SELECTORS)
+            and _click_passwordless_login_if_available(page, log, context="OAuth 邮箱页提交后(密码优先回退)")
+        ):
+            passwordless_fallback_clicked = True
+            time.sleep(0.5)
+            continue
         time.sleep(0.5)
     return {"ok": False, "status": 0, "url": last_url, "data": None, "text": "OAuth 邮箱页提交后未跳转"}
 
@@ -1769,7 +1901,7 @@ def _do_codex_oauth(page, cookies_dict: dict, email: str, password: str, otp_cal
             if state["page_type"] in {"login_password", "create_account_password"}:
                 log("  OAuth 页面需要密码登录，提交密码...")
                 # OAuth 流程中直接填密码登录，不尝试恢复到注册态
-                password_resp = _submit_oauth_password_direct(page, password, log)
+                password_resp = _submit_password_with_retry(page, password, log, oauth_mode=True)
                 log(f"  OAuth 密码页提交状态: {password_resp.get('status', 0)}")
                 if not password_resp.get("ok"):
                     raise RuntimeError(f"OAuth 密码页提交失败: {(password_resp.get('text') or '')[:300]}")
@@ -1779,15 +1911,25 @@ def _do_codex_oauth(page, cookies_dict: dict, email: str, password: str, otp_cal
                 if not otp_callback:
                     log("  ⚠️ OAuth 需要邮箱 OTP 但没有 otp_callback")
                     return None
-                log("  OAuth 等待邮箱验证码...")
-                code = otp_callback()
-                if not code:
-                    log("  ⚠️ OAuth OTP 获取失败")
-                    return None
-                otp_resp = _submit_otp_via_page(page, code, log)
-                log(f"  OAuth 验证码页提交状态: {otp_resp.get('status', 0)}")
-                if not otp_resp.get("ok"):
-                    raise RuntimeError(f"OAuth 验证码校验失败: {(otp_resp.get('text') or '')[:300]}")
+                otp_resp = None
+                max_otp_attempts = 3
+                for otp_attempt in range(1, max_otp_attempts + 1):
+                    log(f"  OAuth 等待邮箱验证码 (尝试 {otp_attempt}/{max_otp_attempts})...")
+                    code = otp_callback()
+                    if not code:
+                        log("  ⚠️ OAuth OTP 获取失败")
+                        return None
+                    otp_resp = _submit_otp_via_page(page, code, log)
+                    log(f"  OAuth 验证码页提交状态: {otp_resp.get('status', 0)}")
+                    if otp_resp.get("ok"):
+                        break
+                    if otp_attempt >= max_otp_attempts or not _is_retryable_email_otp_failure(otp_resp):
+                        break
+                    log(f"  OAuth 验证码提交失败，准备重试: {(otp_resp.get('text') or '')[:160]}")
+                    _request_email_resend(page, log)
+                    time.sleep(2.0)
+                if not otp_resp or not otp_resp.get("ok"):
+                    raise RuntimeError(f"OAuth 验证码校验失败: {(otp_resp or {}).get('text', '')[:300]}")
                 continue
 
             if state["page_type"] == "about_you":
@@ -2093,6 +2235,8 @@ def _handle_add_phone_challenge(
                 or "phone_number_in_use" in error_msg
                 or "already" in error_msg.lower()
                 or "in use" in error_msg.lower()
+                or "手机号输入框填写失败" in error_msg
+                or "未找到可见可编辑的手机号输入框" in error_msg
             )
             if not should_retry:
                 raise
@@ -2176,90 +2320,153 @@ def _do_add_phone_attempt(
     _browser_pause(page)
 
     # ---- 第3步: 填写手机号 ----
-    phone_input_sel = _wait_for_any_selector(page, PHONE_INPUT_SELECTORS, timeout=10)
-    if phone_input_sel:
-        # 如果成功选了国家，输入本地号码；否则输入完整号码
-        fill_value = local_number if country_selected else phone_number
-        filled = _fill_input_like_user(page, phone_input_sel, fill_value)
-        # _fill_input_like_user 用严格相等验证，但 add-phone 页面可能在 input 中自动加了国家前缀
-        # 所以额外检查 input.value 是否包含我们填入的号码
-        if not filled:
-            try:
-                actual_val = str(page.evaluate(
-                    "(sel) => { const el = document.querySelector(sel); return el ? el.value : ''; }",
-                    phone_input_sel,
-                ) or "")
-                # 如果 input 值包含我们的号码（可能前面有 +56 之类的前缀），认为成功
-                if fill_value and fill_value in actual_val.replace(" ", "").replace("-", ""):
-                    filled = True
-                    log(f"  手机号已填写(含前缀): {actual_val[:12]}...")
-            except Exception:
-                pass
-        if not filled:
-            # fallback: 尝试先清空再用 keyboard.type 输入
-            log(f"  _fill_input_like_user 失败，尝试 keyboard fallback...")
-            try:
-                page.click(phone_input_sel)
-                time.sleep(0.3)
-                # 三次全选删除确保清空
-                for _ in range(3):
+    def _clean_number(value: str) -> str:
+        return re.sub(r"\D+", "", str(value or ""))
+
+    def _resolve_phone_input_locator(timeout: int = 10):
+        deadline = time.time() + max(timeout, 1)
+        while time.time() < deadline:
+            for selector in PHONE_INPUT_SELECTORS:
+                try:
+                    locator = page.locator(selector)
+                    count = min(locator.count(), 5)
+                except Exception:
+                    continue
+                for idx in range(count):
+                    candidate = locator.nth(idx)
+                    try:
+                        candidate.wait_for(state="visible", timeout=250)
+                    except Exception:
+                        continue
+                    try:
+                        if not candidate.is_enabled():
+                            continue
+                    except Exception:
+                        pass
+                    try:
+                        if str(candidate.get_attribute("readonly") or "").strip():
+                            continue
+                    except Exception:
+                        pass
+                    label = selector if idx == 0 else f"{selector} [idx={idx}]"
+                    return candidate, label
+            time.sleep(0.25)
+        return None, ""
+
+    phone_input_locator, phone_input_sel = _resolve_phone_input_locator(timeout=10)
+    if not phone_input_locator:
+        raise RuntimeError("未找到可见可编辑的手机号输入框")
+
+    # 如果成功选了国家，输入本地号码；否则输入完整号码
+    fill_value = local_number if country_selected else phone_number
+    expected_digits = _clean_number(fill_value)
+
+    def _current_phone_value() -> str:
+        try:
+            return str(phone_input_locator.input_value() or "")
+        except Exception:
+            return ""
+
+    def _is_phone_value_ok() -> bool:
+        current_digits = _clean_number(_current_phone_value())
+        return bool(expected_digits and expected_digits in current_digits)
+
+    filled = False
+    try:
+        phone_input_locator.click(timeout=1500)
+        _browser_pause(page)
+        try:
+            phone_input_locator.fill("")
+        except Exception:
+            pass
+        _browser_pause(page, headed=False)
+        try:
+            phone_input_locator.type(fill_value, delay=random.randint(30, 75))
+        except Exception:
+            pass
+        filled = _is_phone_value_ok()
+    except Exception:
+        filled = False
+
+    if not filled:
+        log("  手机号输入主路径失败，尝试 keyboard fallback...")
+        try:
+            phone_input_locator.click(timeout=1500)
+            time.sleep(0.2)
+            for _ in range(2):
+                try:
+                    page.keyboard.press("Control+a")
+                except Exception:
+                    pass
+                try:
                     page.keyboard.press("Meta+a")
-                    time.sleep(0.1)
-                    page.keyboard.press("Backspace")
-                    time.sleep(0.1)
-                page.keyboard.type(fill_value, delay=random.randint(30, 70))
-                time.sleep(0.3)
-                # 验证输入值
-                actual = page.evaluate(
-                    "(sel) => { const el = document.querySelector(sel); return el ? el.value : ''; }",
-                    phone_input_sel,
-                )
-                actual_clean = str(actual or "").replace(" ", "").replace("-", "")
-                if fill_value in actual_clean:
-                    filled = True
-                    log(f"  keyboard fallback 成功: {str(actual or '')[:12]}...")
-            except Exception as e:
-                log(f"  keyboard fallback 失败: {e}")
-        if not filled:
-            # 最终 fallback: 直接用 JS 设置值
-            try:
-                js_ok = page.evaluate(
+                except Exception:
+                    pass
+                time.sleep(0.1)
+                page.keyboard.press("Backspace")
+                time.sleep(0.1)
+            page.keyboard.type(fill_value, delay=random.randint(28, 65))
+            time.sleep(0.3)
+            filled = _is_phone_value_ok()
+        except Exception as e:
+            log(f"  keyboard fallback 失败: {e}")
+
+    if not filled:
+        try:
+            js_value = str(
+                phone_input_locator.evaluate(
                     """
-                    ({ selector, value }) => {
-                      const input = document.querySelector(selector);
-                      if (!input) return false;
-                      input.focus();
+                    (input, value) => {
+                      if (!input) return '';
+                      input.focus?.();
                       const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
                       if (setter) setter.call(input, value);
                       else input.value = value;
                       input.dispatchEvent(new Event('input', { bubbles: true }));
                       input.dispatchEvent(new Event('change', { bubbles: true }));
-                      // 也触发 React 合成事件
-                      const nativeEvent = new Event('input', { bubbles: true });
-                      Object.defineProperty(nativeEvent, 'target', { writable: false, value: input });
-                      input.dispatchEvent(nativeEvent);
-                      return input.value.includes(value);
+                      return String(input.value || '');
                     }
                     """,
-                    {"selector": phone_input_sel, "value": fill_value},
+                    fill_value,
                 )
-                if js_ok:
-                    filled = True
-                    log(f"  JS setValue fallback 成功")
-            except Exception as e:
-                log(f"  JS setValue fallback 失败: {e}")
-        if not filled:
-            raise RuntimeError(f"手机号输入框填写失败: {phone_input_sel}")
-        log(f"  手机号输入框已填写: {phone_input_sel} value={fill_value[:4]}...")
-    else:
-        raise RuntimeError("未找到手机号输入框")
+                or ""
+            )
+            if expected_digits and expected_digits in _clean_number(js_value):
+                filled = True
+                log("  JS setValue fallback 成功")
+        except Exception as e:
+            log(f"  JS setValue fallback 失败: {e}")
+
+    if not filled:
+        try:
+            debug_meta = phone_input_locator.evaluate(
+                """
+                (input) => ({
+                  type: String(input?.type || ''),
+                  name: String(input?.name || ''),
+                  id: String(input?.id || ''),
+                  placeholder: String(input?.placeholder || ''),
+                  disabled: !!input?.disabled,
+                  readOnly: !!input?.readOnly,
+                  value: String(input?.value || ''),
+                })
+                """
+            )
+            log(f"  手机号输入框元信息: {debug_meta}")
+        except Exception:
+            pass
+        raise RuntimeError(f"手机号输入框填写失败: {phone_input_sel or 'tel_input'}")
+
+    log(f"  手机号输入框已填写: {phone_input_sel} value={fill_value[:4]}...")
     _browser_pause(page)
 
     # ---- 第4步: 点击发送按钮 ----
     send_sel = _click_first(page, PHONE_SEND_SELECTORS, timeout=8)
     if send_sel:
         log(f"  已点击发送按钮: {send_sel}")
-    elif _submit_form_with_fallback(page, phone_input_sel):
+    elif _submit_form_with_locator_fallback(phone_input_locator):
+        log("  未找到发送按钮，已使用 locator 表单 fallback 提交")
+    elif _submit_form_with_fallback(page, "input[type='tel']"):
         log("  未找到发送按钮，已使用表单 fallback 提交")
     else:
         raise RuntimeError("未找到发送验证码按钮")
@@ -2892,6 +3099,50 @@ def _submit_password_via_page(page, password: str, log) -> dict:
     return {"ok": False, "status": 0, "url": last_url, "data": None, "text": "密码页提交后未跳转"}
 
 
+def _submit_password_with_retry(page, password: str, log, *, oauth_mode: bool = False) -> dict:
+    submit_func = _submit_oauth_password_direct if oauth_mode else _submit_password_via_page
+    context = "OAuth 密码页" if oauth_mode else "密码页"
+    max_attempts = _get_auth_retry_attempts()
+    fallback_url = str(page.url or "")
+    last_resp = None
+
+    for attempt in range(1, max_attempts + 1):
+        if attempt > 1:
+            _prepare_password_retry(page, fallback_url, log, context=context)
+            time.sleep(min(1.5 + (attempt - 2) * 0.5, 3.0))
+
+        try:
+            resp = submit_func(page, password, log)
+        except Exception as exc:
+            resp = {
+                "ok": False,
+                "status": 0,
+                "url": str(page.url or fallback_url or ""),
+                "data": None,
+                "text": str(exc),
+            }
+
+        if resp.get("ok"):
+            if attempt > 1:
+                log(f"{context} 第{attempt}/{max_attempts}次提交成功")
+            return resp
+
+        last_resp = resp
+        if attempt >= max_attempts or not _is_retryable_password_submit_response(resp):
+            return resp
+
+        err = str(resp.get("text") or "").strip()
+        log(f"{context} 第{attempt}/{max_attempts}次提交失败，准备重试: {err[:180] or 'unknown'}")
+
+    return last_resp or {
+        "ok": False,
+        "status": 0,
+        "url": str(page.url or fallback_url or ""),
+        "data": None,
+        "text": f"{context} 多次提交后仍失败",
+    }
+
+
 def _submit_otp_via_page(page, code: str, log) -> dict:
     otp = str(code or "").strip()
     if not otp:
@@ -3002,6 +3253,14 @@ def _submit_otp_via_page(page, code: str, log) -> dict:
 
     deadline = time.time() + 20
     last_url = page.url
+    otp_error_tokens = [
+        "invalid code",
+        "incorrect code",
+        "wrong code",
+        "code is invalid",
+        "code has expired",
+        "invalid verification code",
+    ]
     while time.time() < deadline:
         current_url = page.url
         last_url = current_url or last_url
@@ -3011,14 +3270,67 @@ def _submit_otp_via_page(page, code: str, log) -> dict:
             return {"ok": True, "status": 200, "url": current_url, "data": None, "text": ""}
         if "consent" in current_url or "sign-in-with-chatgpt" in current_url or "workspace" in current_url or "organization" in current_url:
             return {"ok": True, "status": 200, "url": current_url, "data": None, "text": ""}
-        try:
-            error_text = page.locator("text=Invalid code").first.text_content(timeout=400)
-        except Exception:
-            error_text = ""
+        error_text = ""
+        for marker in (
+            "text=Invalid code",
+            "text=Incorrect code",
+            "text=Wrong code",
+            "text=Code expired",
+            "text=验证码错误",
+        ):
+            try:
+                candidate = page.locator(marker).first.text_content(timeout=250)
+            except Exception:
+                candidate = ""
+            if candidate:
+                error_text = str(candidate or "").strip()
+                break
+        if not error_text:
+            try:
+                body_text = str(page.locator("body").inner_text(timeout=250) or "").lower()
+                for token in otp_error_tokens:
+                    if token in body_text:
+                        error_text = token
+                        break
+            except Exception:
+                pass
         if error_text:
             return {"ok": False, "status": 400, "url": current_url, "data": None, "text": error_text}
         time.sleep(0.5)
     return {"ok": False, "status": 0, "url": last_url, "data": None, "text": "验证码页提交后未跳转"}
+
+
+def _request_email_resend(page, log) -> bool:
+    selector = _click_first(
+        page,
+        [
+            'button:has-text("Resend email")',
+            'a:has-text("Resend email")',
+            'button:has-text("resend")',
+            'a:has-text("resend")',
+        ],
+        timeout=4,
+    )
+    if selector:
+        log(f"已触发重发邮箱验证码: {selector}")
+        return True
+    return False
+
+
+def _is_retryable_email_otp_failure(resp: dict) -> bool:
+    status = int((resp or {}).get("status") or 0)
+    text = str((resp or {}).get("text") or "").strip().lower()
+    if status == 0:
+        return True
+    retry_tokens = (
+        "invalid code",
+        "incorrect code",
+        "wrong code",
+        "expired",
+        "验证码",
+        "verification code",
+    )
+    return any(token in text for token in retry_tokens)
 
 
 def _submit_about_you_via_page(page, log) -> dict:
@@ -3731,7 +4043,7 @@ def _browser_registration_flow(page, email: str, password: str, otp_callback, ph
                 f"login_session={'yes' if pre_cookies.get('login_session') else 'no'}, "
                 f"oai-client-auth-session={'yes' if pre_cookies.get('oai-client-auth-session') else 'no'}"
             )
-            reg_resp = _submit_password_via_page(page, password, log)
+            reg_resp = _submit_password_with_retry(page, password, log, oauth_mode=False)
             log(f"密码页提交状态: {reg_resp.get('status', 0)}")
             if not reg_resp.get("ok"):
                 raise RuntimeError(f"密码页提交失败: {(reg_resp.get('text') or '')[:300]}")
@@ -3745,27 +4057,35 @@ def _browser_registration_flow(page, email: str, password: str, otp_callback, ph
             if _recover_signup_password_page(page, log):
                 state = _derive_registration_state_from_page(page)
                 continue
-            log("注册流程落到已有账号登录密码页，按登录流程继续认证...")
-            login_resp = _submit_oauth_password_direct(page, password, log)
-            log(f"登录密码页提交状态: {login_resp.get('status', 0)}")
-            if not login_resp.get("ok"):
-                raise RuntimeError(f"登录密码页提交失败: {(login_resp.get('text') or '')[:300]}")
-            state = _extract_flow_state(login_resp.get("data"), login_resp.get("url", page.url))
-            if not state.get("page_type"):
-                state = _derive_registration_state_from_page(page)
-            continue
+            # In register tasks we generally expect to land on create-account flow.
+            # When OpenAI redirects to login password page, it almost always means
+            # the email already has an existing account. Treat this as a
+            # recoverable signal so the task runner can rotate to a new mailbox.
+            raise RuntimeError("邮箱已注册（OpenAI 返回 login_password）")
 
         if _is_email_otp(state):
             if not otp_callback:
                 raise RuntimeError("ChatGPT 注册需要邮箱验证码但未提供 otp_callback")
-            log("等待 ChatGPT 验证码")
-            code = otp_callback()
-            if not code:
-                raise RuntimeError("未获取到验证码")
-            otp_resp = _submit_otp_via_page(page, code, log)
-            log(f"验证码页提交状态: {otp_resp.get('status', 0)}")
-            if not otp_resp.get("ok"):
-                raise RuntimeError(f"验证码校验失败: {(otp_resp.get('text') or '')[:300]}")
+            otp_resp = None
+            max_otp_attempts = 3
+            for otp_attempt in range(1, max_otp_attempts + 1):
+                log(f"等待 ChatGPT 验证码 (尝试 {otp_attempt}/{max_otp_attempts})")
+                code = otp_callback()
+                if not code:
+                    raise RuntimeError("未获取到验证码")
+                otp_resp = _submit_otp_via_page(page, code, log)
+                log(f"验证码页提交状态: {otp_resp.get('status', 0)}")
+                if otp_resp.get("ok"):
+                    break
+                if otp_attempt >= max_otp_attempts or not _is_retryable_email_otp_failure(otp_resp):
+                    break
+                log(f"验证码提交失败，准备重试: {(otp_resp.get('text') or '')[:160]}")
+                _request_email_resend(page, log)
+                time.sleep(2.0)
+
+            if not otp_resp or not otp_resp.get("ok"):
+                raise RuntimeError(f"验证码校验失败: {(otp_resp or {}).get('text', '')[:300]}")
+
             state = _extract_flow_state(otp_resp.get("data"), otp_resp.get("url", page.url))
             if not state.get("page_type"):
                 state = _derive_registration_state_from_page(page)
@@ -3849,9 +4169,19 @@ class ChatGPTBrowserRegister:
         launch_opts = {"headless": self.headless}
         if proxy:
             launch_opts["proxy"] = proxy
-            launch_opts["geoip"] = True
+            geoip_enabled = str(os.environ.get("AAR_CAMOUFOX_GEOIP", "")).strip().lower() in {
+                "1",
+                "true",
+                "yes",
+                "on",
+            }
+            if geoip_enabled:
+                launch_opts["geoip"] = True
+                self.log("Camoufox geoip 已启用")
+            else:
+                self.log("Camoufox geoip 已禁用（如需开启，设置环境变量 AAR_CAMOUFOX_GEOIP=1）")
 
-        with Camoufox(**launch_opts) as browser:
+        with Camoufox(exclude_addons=[DefaultAddons.UBO], **launch_opts) as browser:
             page = browser.new_page()
             self.log("启动浏览器上下文注册状态机")
             final_state = _browser_registration_flow(
@@ -3876,6 +4206,20 @@ class ChatGPTBrowserRegister:
         codex_result = self._retry_oauth_fresh_browser(email, password)
         if codex_result:
             self.log(f"全新浏览器 OAuth 成功: account_id={codex_result.get('account_id','')}")
+            phone_number = ""
+            sms_activation_id = ""
+            sms_provider = ""
+            sms_country = ""
+            sms_service = ""
+            callback = self.phone_callback
+            if callback is not None:
+                activation = getattr(callback, "activation", None)
+                if activation is not None:
+                    phone_number = str(getattr(activation, "phone_number", "") or "").strip()
+                    sms_activation_id = str(getattr(activation, "activation_id", "") or "").strip()
+                    sms_country = str(getattr(activation, "country", "") or "").strip()
+                sms_provider = str(getattr(callback, "provider_key", "") or "").strip()
+                sms_service = str(getattr(callback, "service", "") or "").strip()
             return {
                 "email": email, "password": password,
                 "account_id": codex_result.get("account_id", ""),
@@ -3884,6 +4228,11 @@ class ChatGPTBrowserRegister:
                 "id_token": codex_result.get("id_token", ""),
                 "session_token": "", "workspace_id": "",
                 "cookies": "", "profile": {},
+                "phone_number": phone_number,
+                "sms_activation_id": sms_activation_id,
+                "sms_provider": sms_provider,
+                "sms_country": sms_country,
+                "sms_service": sms_service,
             }
 
         raise RuntimeError("ChatGPT 注册未完成完整 OAuth callback，已拒绝回退到 session/access_token 半成品结果")
@@ -3895,7 +4244,7 @@ class ChatGPTBrowserRegister:
         if proxy:
             launch_opts["proxy"] = proxy
         try:
-            with Camoufox(**launch_opts) as browser:
+            with Camoufox(exclude_addons=[DefaultAddons.UBO], **launch_opts) as browser:
                 page = browser.new_page()
                 self.log("  全新浏览器 OAuth 开始...")
                 result = _do_codex_oauth(
